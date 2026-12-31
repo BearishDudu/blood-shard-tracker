@@ -1,17 +1,13 @@
 package com.vyretracker;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonSyntaxException;
 import com.google.inject.Provides;
-import java.io.File;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
 import java.util.*;
 import javax.inject.Inject;
 import javax.swing.SwingUtilities;
 import net.runelite.api.*;
 import net.runelite.api.events.*;
-import net.runelite.client.RuneLite;
 import net.runelite.client.callback.ClientThread;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.events.ConfigChanged;
@@ -30,6 +26,8 @@ import org.slf4j.LoggerFactory;
 @PluginDescriptor(name = "Blood Shard Tracker", description = "Vyrewatch Sentinel kills and blood shards")
 public class VyreTrackerPlugin extends Plugin
 {
+	private static final String CONFIG_GROUP = "bloodshardtracker";
+	private static final String DATA_KEY_PREFIX = "data_";
 	private static final String NPC_NAME = "Vyrewatch Sentinel";
 	private static final int BLOOD_SHARD = 24777;
 	static final long HOUR = 3_600_000L;
@@ -48,7 +46,7 @@ public class VyreTrackerPlugin extends Plugin
 		int lastSessionKills;
 		long lastSessionStart;
 		int dryKills;
-		// kills grouped by hour, so the save file stays small
+		// kills grouped by hour, so the stored JSON stays small
 		TreeMap<Long, Integer> hours = new TreeMap<>();
 		List<Shard> shards = new ArrayList<>();
 	}
@@ -57,6 +55,7 @@ public class VyreTrackerPlugin extends Plugin
 	@Inject private ClientThread clientThread;
 	@Inject private ClientToolbar toolbar;
 	@Inject private ItemManager itemManager;
+	@Inject private ConfigManager configManager;
 	@Inject private Gson gson;
 	@Inject private VyreTrackerConfig config;
 
@@ -79,7 +78,11 @@ public class VyreTrackerPlugin extends Plugin
 	{
 		panel = new VyreTrackerPanel(() -> clientThread.invoke(this::resetKills));
 		panel.showReset(config.showReset());
-		button = NavigationButton.builder().tooltip("Blood Shard Tracker").icon(ImageUtil.loadImageResource(VyreTrackerPlugin.class, "icon.png")).panel(panel).build();
+		button = NavigationButton.builder()
+			.tooltip("Blood Shard Tracker")
+			.icon(ImageUtil.loadImageResource(VyreTrackerPlugin.class, "icon.png"))
+			.panel(panel)
+			.build();
 		toolbar.addNavigation(button);
 		clientThread.invoke(this::load);
 	}
@@ -147,6 +150,7 @@ public class VyreTrackerPlugin extends Plugin
 		{
 			return;
 		}
+		boolean changed = false;
 		for (ItemStack item : e.getItems())
 		{
 			if (item.getId() != BLOOD_SHARD)
@@ -162,6 +166,10 @@ public class VyreTrackerPlugin extends Plugin
 				data.shards.add(s);
 				data.dryKills = 0;
 			}
+			changed = true;
+		}
+		if (changed)
+		{
 			save();
 			refresh();
 		}
@@ -170,11 +178,14 @@ public class VyreTrackerPlugin extends Plugin
 	@Subscribe
 	public void onConfigChanged(ConfigChanged e)
 	{
-		if ("bloodshardtracker".equals(e.getGroup()))
+		if (CONFIG_GROUP.equals(e.getGroup()))
 		{
 			boolean show = config.showReset();
 			VyreTrackerPanel p = panel;
-			SwingUtilities.invokeLater(() -> p.showReset(show));
+			if (p != null)
+			{
+				SwingUtilities.invokeLater(() -> p.showReset(show));
+			}
 		}
 	}
 
@@ -193,9 +204,9 @@ public class VyreTrackerPlugin extends Plugin
 		refresh();
 	}
 
-	private File file()
+	private String dataKey()
 	{
-		return new File(new File(RuneLite.RUNELITE_DIR, "vyre-tracker"), account + ".json");
+		return DATA_KEY_PREFIX + account;
 	}
 
 	private void load()
@@ -208,17 +219,34 @@ public class VyreTrackerPlugin extends Plugin
 		account = hash;
 		sessionKills = 0;
 		fighting.clear();
-		try
+
+		String json = configManager.getConfiguration(CONFIG_GROUP, dataKey());
+		if (json == null || json.isEmpty())
 		{
-			data = file().exists()
-				? gson.fromJson(new String(Files.readAllBytes(file().toPath()), StandardCharsets.UTF_8), Data.class)
-				: new Data();
+			data = new Data();
 		}
-		catch (Exception ex)
+		else
 		{
-			data = null; // never overwrite a save we could not read
-			log.warn("Could not read tracker data", ex);
+			try
+			{
+				Data loaded = gson.fromJson(json, Data.class);
+				data = loaded != null ? loaded : new Data();
+				if (data.hours == null)
+				{
+					data.hours = new TreeMap<>();
+				}
+				if (data.shards == null)
+				{
+					data.shards = new ArrayList<>();
+				}
+			}
+			catch (JsonSyntaxException ex)
+			{
+				data = null; // never overwrite data we could not parse
+				log.warn("Could not parse tracker data", ex);
+			}
 		}
+
 		if (data != null)
 		{
 			// saves from older versions have no dry streak, so rebuild it from the kill counts
@@ -230,18 +258,11 @@ public class VyreTrackerPlugin extends Plugin
 
 	private void save()
 	{
-		try
+		if (data == null || account == -1)
 		{
-			File target = file();
-			target.getParentFile().mkdirs();
-			File tmp = new File(target.getPath() + ".tmp");
-			Files.write(tmp.toPath(), gson.toJson(data).getBytes(StandardCharsets.UTF_8));
-			Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+			return;
 		}
-		catch (Exception ex)
-		{
-			log.warn("Could not save tracker data", ex);
-		}
+		configManager.setConfiguration(CONFIG_GROUP, dataKey(), gson.toJson(data));
 	}
 
 	// Hands the panel a copy, so the UI thread never reads live data
@@ -255,6 +276,9 @@ public class VyreTrackerPlugin extends Plugin
 		int kills = sessionKills;
 		long start = sessionStart;
 		VyreTrackerPanel p = panel;
-		SwingUtilities.invokeLater(() -> p.update(copy, kills, start));
+		if (p != null)
+		{
+			SwingUtilities.invokeLater(() -> p.update(copy, kills, start));
+		}
 	}
 }
